@@ -2832,9 +2832,9 @@
       "get_metrics": false,
       "where_latest_partition": false,
       "expand_data": false,
-      "query_cost_estimation": false,
+      "query_cost_estimation": true,
       "sql_validation": false,
-      "score": 61,
+      "score": 71,
       "max_score": 201,
       "documentation": {
         "description": "ClickHouse is an open-source column-oriented database for real-time analytics using SQL. It's known for extremely fast query performance on large datasets.",
@@ -2987,9 +2987,9 @@
       "get_metrics": false,
       "where_latest_partition": false,
       "expand_data": false,
-      "query_cost_estimation": false,
+      "query_cost_estimation": true,
       "sql_validation": false,
-      "score": 51,
+      "score": 61,
       "max_score": 201,
       "documentation": {
         "pypi_packages": [],
