@@ -58,7 +58,12 @@ WORKLOAD = {
 }
 
 
+OVER = None  # per-chart timeouts (4 ints) for doctor-suggested; set from --timeouts
+
+
 def timeout_for(chart, scenario):
+    if scenario == "doctor-suggested":
+        return OVER[CHARTS.index(chart)]
     if scenario == "doctor" and chart["timeout"] is not None:
         return max(chart["timeout"], DOCTOR_TIMEOUT)
     return chart["timeout"] if chart["timeout"] is not None else DEFAULT_TIMEOUT
@@ -216,8 +221,8 @@ class Harness:
         self.slices = []
         for c in CHARTS:
             s = db.session.query(Slice).filter_by(slice_name=c["name"]).one()
-            s.cache_timeout = c["timeout"] if scenario != "doctor" else (
-                DOCTOR_TIMEOUT if c["timeout"] is not None else None)
+            t = timeout_for(c, scenario)
+            s.cache_timeout = None if c["timeout"] is None and t == DEFAULT_TIMEOUT else t
             self.slices.append(s)
         db.session.commit()
         self.user = security_manager.find_user(username="admin")
@@ -276,13 +281,54 @@ def keycheck(h):
     return a == b
 
 
+def suggest(args):
+    """Doctor usage check on a recorded request log: log rows in the shape
+    events.parse_event reads, then usage's own aggregation and timeout rule
+    (the value that becomes the `usage_expired_misses` action). Run with
+    BENCH_WT = the doctor-usage worktree."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    rows = json.load(open(args.record))
+
+    def body(app, clock):
+        from superset.doctor import events, usage
+
+        t0 = datetime(2026, 1, 1)
+        evs = []
+        for n, r in enumerate(rows, 1):
+            c = CHARTS[r["chart"]]
+            query = {
+                "columns": c["columns"], "metrics": [c["metric"]],
+                "filters": [{"col": col, "op": "IN", "val": v} for col, v in r["filters"]],
+                "orderby": [[c["columns"][0], True]] if c["columns"] else [], "row_limit": 10000,
+            }
+            rec = {"queries": [query], "force": str(r["force"]).lower(), "result_format": "json",
+                   "query_ms": [r["ms"]] if not r["cached"] else [],
+                   "cache_age_s": [r["age"]] if r["cached"] and r["age"] is not None else []}
+            row = SimpleNamespace(id=n, dttm=t0 + timedelta(seconds=r["t"]), slice_id=r["chart"] + 1,
+                                  dashboard_id=1, user_id=1, json=json.dumps(rec))
+            evs.append(usage._event(row))
+        charts, _ = usage._aggregate(evs[::-1])  # newest first, as _read_events returns
+        out = []
+        for i in range(len(CHARTS)):
+            ch = charts.get(i + 1)
+            gaps = usage._expired_gaps(ch, OVER[i]) if ch else []
+            out.append({"chart": i, "current": OVER[i], "expired_misses": len(gaps),
+                        "suggested": usage._suggested_timeout(ch, OVER[i]) if ch else None})
+        return out
+
+    print(json.dumps(in_superset(body)))
+
+
 def percentile(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
 
 
 def run(args):
-    loads = gen_workload(args.seed, args.p)
+    loads = [x for x in gen_workload(args.seed, args.p) if args.t0 <= x["t"] < args.t1]
+    label = args.scenario + (f"@t{args.t0:g}-{args.t1:g}" if (args.t0, args.t1) != (0, WORKLOAD["window_s"]) else "")
     wl_hash = hashlib.sha256(json.dumps(loads).encode()).hexdigest()[:12]
 
     def body(app, clock):
@@ -298,7 +344,7 @@ def run(args):
         for load in loads:
             clock[0] = load["t"]
             for i in range(len(CHARTS)):
-                n0, t0 = h.engine["n"], time.perf_counter()
+                n0, s0, t0 = h.engine["n"], h.engine["s"], time.perf_counter()
                 try:
                     q = h.payload(i, load["filters"], load["force"])
                 except Exception as ex:  # noqa: BLE001
@@ -318,11 +364,17 @@ def run(args):
                 else:
                     produced[q["cache_key"]] = clock[0]
                 rec.append({
+                    "t": load["t"], "ms": (h.engine["s"] - s0) * 1000 if ran else None,
                     "chart": i, "filters": load["filters"], "force": load["force"],
                     "cached": cached, "lat": lat, "age": age, "hash": data_hash(q),
                     "ttl": q.get("cache_timeout"),
                 })
         engine_n, engine_s = h.engine["n"], h.engine["s"]
+        if args.record:  # training window: save the request log for `suggest`, no guards
+            keys = ("t", "chart", "filters", "force", "cached", "ms", "age")
+            json.dump([{k: r[k] for k in keys} for r in rec], open(args.record, "w"))
+            print("recorded", len(rec), "requests to", args.record)
+            return None
 
         # correctness: each cached response vs an uncached run of the exact request
         h.engine["on"] = False
@@ -344,7 +396,7 @@ def run(args):
         hits = sum(r["cached"] for r in rec)
         forced = sum(r["force"] for r in rec)
         return {
-            "variant": args.variant, "scenario": args.scenario, "seed": args.seed, "p_shuffle": args.p,
+            "variant": args.variant, "scenario": label, "seed": args.seed, "p_shuffle": args.p,
             "workload": WORKLOAD, "workload_sha": wl_hash, "loads": len(loads),
             "order_insensitive_key": order_insensitive,
             "requests": len(rec) + failures, "forced": forced, "hits": hits,
@@ -362,8 +414,10 @@ def run(args):
         }
 
     res = in_superset(body)
+    if res is None:
+        return
     os.makedirs(f"{HERE}/results", exist_ok=True)
-    out = f"{HERE}/results/{args.variant}_{args.scenario}_p{args.p}_s{args.seed}.json"
+    out = f"{HERE}/results/{args.variant}_{label}_p{args.p}_s{args.seed}.json"
     with open(out, "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: v for k, v in res.items() if k != "workload"}))
@@ -395,18 +449,28 @@ def summarize():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["gen-data", "setup", "keycheck", "run", "summarize"])
+    ap.add_argument("cmd", choices=["gen-data", "setup", "keycheck", "run", "summarize", "suggest"])
     ap.add_argument("--variant", default="base")
-    ap.add_argument("--scenario", default="plain", choices=["plain", "doctor"])
+    ap.add_argument("--scenario", default="plain", choices=["plain", "doctor", "doctor-suggested"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--p", type=float, default=0.5, help="share of filter states in a shuffled value order")
+    ap.add_argument("--timeouts", help="doctor-suggested: 4 comma-separated per-chart timeouts in seconds")
+    ap.add_argument("--t0", type=float, default=0, help="replay loads from this simulated second")
+    ap.add_argument("--t1", type=float, default=WORKLOAD["window_s"], help="... up to this one")
+    ap.add_argument("--record", help="run: write the request log here and stop; suggest: read it")
     args = ap.parse_args()
+    global OVER
+    if args.timeouts:
+        OVER = [int(x) for x in args.timeouts.split(",")]
+        assert len(OVER) == len(CHARTS)
     if args.cmd == "gen-data":
         gen_data()
     elif args.cmd == "setup":
         setup()
     elif args.cmd == "keycheck":
         print("order-insensitive cache key:", in_superset(lambda app, _c: keycheck(Harness(app, "plain"))))
+    elif args.cmd == "suggest":
+        suggest(args)
     elif args.cmd == "run":
         run(args)
     else:

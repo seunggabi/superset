@@ -171,3 +171,59 @@ findings. The 376 MB baseline is the Superset app itself, not the scan.
 `bench.py`: added p95 latency (README only had p90). New files: `runsweep.sh`, `agg.py`,
 `micro_events.py`, `micro_a.sh`, `micro_scan.py`, `micro_b.sh`. No other fixes were needed; the
 first `run` worked.
+
+## 10. Doctor-suggested timeouts
+
+Instead of the hand-picked 900 s, the timeouts come from the doctor usage check (`feat/doctor-usage`,
+head `02b2fc3c5`: at least 5 expired misses, 75th percentile of the expired gaps, at most 4x the current
+timeout per step). Method and commands are in `README.md` ("Doctor-suggested timeouts"). Per seed, at
+`p_shuffle` 0.5: round 1 replays plain base for the first quarter (0-3600 s) and runs the check; round 2
+applies those values, replays the second quarter (3600-7200 s) and runs it again; the final values are
+then evaluated on the second half (7200-14400 s) for base and change code. Plain and the hand-picked
+900 s are run on the same second half. Every evaluation run starts with a cold cache, so hit rates are
+lower than in section 2. The value used is the one `_suggested_timeout` returns, which is the value of
+the `usage_expired_misses` action; the full `analyze_usage` path was not used because it reads the real
+clock and the `logs` table. Training logs come from base code and the same values are applied to both codes.
+
+Suggested timeouts in seconds (charts: revenue by country and units by product, authored 60 s, always
+the same value for both; revenue by month and total revenue, default 900 s, also the same for both):
+
+| seed | round 1 (60 s charts / 900 s charts) | round 2 (60 s charts / other) | final |
+|---|---|---|---|
+| 1 | 240 (cap applied) / 1531 | 689 / none | 689 / 1531 |
+| 2 | 240 (cap applied) / 1957 | 960 (cap applied) / 2678 | 960 / 2678 |
+| 3 | 240 (cap applied) / 1599 | 576 / 2739 | 576 / 2739 |
+
+The cap applied in round 1 for every seed, so a second round was needed. In seed 2 the cap applied
+again in round 2 (960 = 4 x 240), so that value is not yet settled. The check also raised the two
+900 s charts to 1.5-2.7 times their timeout; the hand-picked scenario left them alone.
+
+Second half, `p_shuffle` 0.5, seeds 1-3, mean (min-max). About 1,170 requests per run (1,024-1,264).
+
+| code | timeouts | hit rate % | warehouse queries | engine time s | max data age s |
+|---|---|---|---|---|---|
+| base | plain | 31.4 (27.5-34.0) | 799 (742-852) | 19.4 (17.4-20.8) | 888 |
+| base | hand-picked 900 s | 48.9 (44.5-52.0) | 593 (568-628) | 14.1 (12.9-15.1) | 888 |
+| base | doctor-suggested | 52.0 (46.9-55.9) | 557 (544-570) | 13.3 (12.2-14.1) | 2731 |
+| change | plain | 39.9 (35.5-42.8) | 699 (660-742) | 17.0 (16.0-17.6) | 900 |
+| change | hand-picked 900 s | 61.7 (57.4-64.5) | 444 (432-464) | 10.4 (10.2-10.6) | 900 |
+| change | doctor-suggested | 66.1 (61.9-70.1) | 393 (378-410) | 9.4 (8.6-10.2) | 2734 |
+
+Max data age is the largest over the three seeds (per-seed values 1508, 2656 and 2731 on base).
+
+Reading it:
+
+- Against plain base, doctor-suggested saves 30.3% of warehouse queries (799 to 557); the hand-picked
+  900 s saves 25.8% (799 to 593). With the key change the figures are 43.8% against plain base (799 to
+  393) and 36.7% against plain change (699 to 393).
+- The tool's values beat the hand-picked one by 36 queries on base (6%) and 51 on change (11%), but they
+  do it by serving older data: up to about 2,700 s against 900 s. Part of that difference is the two
+  default-900 s charts, which the hand-picked scenario did not touch.
+- Guards: all 18 evaluation runs passed. 0 failures, 0 mismatches (10,568 cached responses (all 18 runs) compared
+  against uncached runs), age never above the chart's timeout, reported `cache_timeout` equal to the
+  configured value, `is_cached` consistent with the engine counter. Age also stayed below the assumed
+  3600 s data-change interval, but only because the tool's 86,400 s ceiling was never reached; the
+  tool itself knows nothing about how often the data changes.
+- Limits: 3 seeds; one synthetic workload with a fixed pool of value sets; training windows of 1 hour
+  each, so the p75 values are estimated from 4-82 expired misses per chart (round 2 charts with only 4
+  to 6 are at the threshold). A cold-start second half understates hit rates for every row alike.

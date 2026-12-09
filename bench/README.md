@@ -95,6 +95,38 @@ data file and cache dirs under `$BENCH_WORK` (default `~/superset-bench-work`,
 on the WSL ext4 disk, not `/mnt/c`). `bench.py` asserts that `superset` is
 imported from the given worktree and that no Redis URL is configured.
 
+## Doctor-suggested timeouts (scenario `doctor-suggested`)
+
+Instead of the hand-picked 900 s, the timeouts come from the doctor usage
+check (`superset/doctor/usage.py` on branch `feat/doctor-usage`). `doctor_suggested.sh`
+does, per seed (p_shuffle 0.5):
+
+1. Round 1: replay the plain base workload for the first quarter (0-3600 s)
+   with `--record`, which writes every request's chart, time, filters,
+   cache outcome, engine time and cache age to a JSON file instead of results.
+2. `bench.py suggest` (run with the doctor-usage worktree as `BENCH_WT`) turns
+   that log into rows shaped as `events.parse_event` reads them (`queries`,
+   `query_ms`, `cache_age_s`, `force`), then calls usage's own `_event`,
+   `_aggregate` and `_suggested_timeout`. That last function computes the value
+   that becomes the `usage_expired_misses` action. It does not go through
+   `analyze_usage`, because that reads the real clock and the `logs` table.
+3. Round 2: apply the suggestions, replay the second quarter (3600-7200 s) and
+   suggest again. The tool caps each step at 4x the current timeout, so a second
+   round lets a capped chart settle.
+4. Evaluate on the second half (7200-14400 s), cold cache, for `plain`,
+   `doctor` (900 s) and `doctor-suggested`, base and change code.
+
+```bash
+WT_ROOT=/mnt/c/Users/$USER ./doctor_suggested.sh   # inside WSL; ~25 runs
+python3 agg.py | grep '@t7200'                      # evaluation rows
+```
+
+New `run` options: `--t0/--t1` (replay only loads in that simulated window),
+`--timeouts a,b,c,d` (per-chart timeouts for `doctor-suggested`), `--record`.
+Windowed results carry the window in the scenario name, for example
+`plain@t7200-14400`. Training logs come from base code only; the same values
+are then applied to base and change.
+
 ## Limits
 
 - Synthetic data and workload; the absolute numbers say nothing about a real
