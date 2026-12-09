@@ -1,0 +1,14 @@
+log keys old-only/new-only: ['cache_age_s', 'db_engine', 'query_ms', 'row_count'] []
+is_cached on hit path: [True, True, True, True, True, True, True, True, True, True]
+
+cache-hit requests: per-round mean/p95 ms (5 rounds, interleaved)
+old [28.39, 27.41, 27.93, 27.27, 27.74] [34.2, 31.6, 33.7, 31.1, 33.1]
+new [27.76, 27.13, 26.36, 27.36, 27.82] [32.4, 31.6, 31.7, 31.8, 33.5]
+pooled n=7500/7500 mean old 27.75 new 27.28 delta -0.47 ms; p95 old 32.8 new 32.3 delta -0.5; median old 26.92 new 26.57
+per-round mean delta ms: [-0.64, -0.28, -1.57, 0.08, 0.08]
+
+forced (miss) requests: per-round mean/p95 ms (5 rounds, interleaved)
+old [69.2, 69.22, 70.08, 68.15, 69.13] [77.1, 76.2, 77.4, 74.1, 77.8]
+new [71.69, 68.34, 65.9, 67.63, 69.73] [80.9, 75.3, 71.3, 74.2, 75.8]
+pooled n=750/750 mean old 69.16 new 68.66 delta -0.50 ms; p95 old 77.1 new 76.7 delta -0.4; median old 68.32 new 67.88
+per-round mean delta ms: [2.48, -0.88, -4.18, -0.52, 0.6]

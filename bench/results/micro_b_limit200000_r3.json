@@ -1,0 +1,1 @@
+{"limit": 200000, "rows_in_logs": 200000, "wall_s": 3.44, "rss_before_scan_mb": 376.3, "process_peak_rss_mb": 440.6, "tracemalloc_peak_mb_second_run": 57.4, "findings": 36, "summary_keys": ["charts", "findings", "rows", "skipped", "totals", "window"]}
